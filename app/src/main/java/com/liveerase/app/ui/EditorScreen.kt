@@ -336,9 +336,9 @@ fun EditorScreen(
                 }
             }
 
-            // Repair radius slider
+            // Edge feather / expansion slider
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("修复半径", color = TextSecondary, fontSize = 12.sp, modifier = Modifier.width(64.dp))
+                Text("边缘融合", color = TextSecondary, fontSize = 12.sp, modifier = Modifier.width(64.dp))
                 Slider(
                     value = state.radiusPx,
                     onValueChange = { viewModel.setRadiusPx(it) },

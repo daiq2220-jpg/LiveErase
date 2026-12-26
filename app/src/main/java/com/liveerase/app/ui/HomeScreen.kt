@@ -313,8 +313,8 @@ fun HomeScreen(
         FeatureItemCard(
             icon = Icons.Rounded.AutoFixHigh,
             iconTint = AccentIndigo,
-            title = "ROI 局部加速修复引擎",
-            description = "内置 OpenCV Telea 与 Navier-Stokes 图像修复算法，仅对水印局部邻域计算，速度提升 10 倍以上。"
+            title = "PatchMatch 环境纹理自适应 + 智能消字",
+            description = "采用多尺度金字塔 PatchMatch 内容识别填充与字迹分离算法，自动克隆周围真实环境纹理与噪点，告别糊成一团的马赛克痕迹。"
         )
         FeatureItemCard(
             icon = Icons.Rounded.Shield,

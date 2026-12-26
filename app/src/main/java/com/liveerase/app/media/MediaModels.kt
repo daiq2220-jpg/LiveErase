@@ -26,9 +26,9 @@ enum class ExportFormat(val label: String, val extension: String, val mimeType: 
 }
 
 enum class InpaintMode(val label: String, val description: String) {
-    TELEA("快速修复", "OpenCV Telea 算法，适合文字/角标"),
-    NAVIER_STOKES("平滑修复", "OpenCV NS 算法，适合渐变/半透明水印"),
-    SOFT_FEATHER("柔化修复", "轻量边界扩散，极速无依赖")
+    TEXTURE_ADAPT("环境自适应", "PatchMatch 纹理克隆，还原周围真实环境无马赛克"),
+    SMART_TEXT("智能消字", "自动分离文字/Logo笔画，最大程度保留字缝原图背景"),
+    NAVIER_STOKES("平滑渐变", "适合纯色天空、柔和光影等平滑背景")
 }
 
 data class MotionPhotoMetadata(

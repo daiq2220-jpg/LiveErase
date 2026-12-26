@@ -43,7 +43,7 @@ data class EditorUiState(
     val activeTool: MaskTool = MaskTool.RECT,
     val brushWidthFraction: Float = 0.045f,
     val maskSpec: WatermarkMaskSpec = WatermarkMaskSpec(),
-    val inpaintMode: InpaintMode = InpaintMode.TELEA,
+    val inpaintMode: InpaintMode = InpaintMode.TEXTURE_ADAPT,
     val radiusPx: Float = 6f,
     val currentFrameIndex: Int = 0,
     val isPlaying: Boolean = false,

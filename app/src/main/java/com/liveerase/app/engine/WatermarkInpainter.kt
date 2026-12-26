@@ -2,37 +2,34 @@ package com.liveerase.app.engine
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Rect
 import com.liveerase.app.LiveEraseApp
 import com.liveerase.app.media.InpaintMode
 import com.liveerase.app.media.WatermarkMaskSpec
 import org.opencv.android.Utils
-import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import org.opencv.photo.Photo
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * Watermark removal engine supporting:
- * 1. OpenCV Telea (`INPAINT_TELEA`) - fast marching method, crisp for logos/text
- * 2. OpenCV Navier-Stokes (`INPAINT_NS`) - fluid-dynamics smoothness for translucent marks
- * 3. Pure-Kotlin Harmonic Boundary Diffusion (`SOFT_FEATHER`) - zero-dependency fallback
- *
- * Uses ROI-cropped inpainting so only the padded neighborhood around the watermark mask
- * is processed, yielding a 10x-30x speedup on high-resolution video & Live Photo frames.
+ * Adaptive Watermark Removal Engine:
+ * 1. `TEXTURE_ADAPT` (Default): Multi-scale Pyramidal PatchMatch content-aware texture synthesis —
+ *    clones real surrounding environment textures, edges, and camera grain without mosaic blur.
+ * 2. `SMART_TEXT`: Automatically isolates text/logo strokes inside the selection box so clean
+ *    background pixels between letters stay untouched, then synthesizes matching texture over strokes.
+ * 3. `NAVIER_STOKES`: Resolution-scaled OpenCV Navier-Stokes fluid interpolation for smooth sky/wall gradients.
  */
 object WatermarkInpainter {
 
-    /**
-     * Inpaints [source] using [maskSpec] and returns a new [Bitmap] with the watermark removed.
-     */
     fun inpaint(
         source: Bitmap,
         maskSpec: WatermarkMaskSpec,
-        mode: InpaintMode = InpaintMode.TELEA,
-        radiusPx: Float = 5f
+        mode: InpaintMode = InpaintMode.TEXTURE_ADAPT,
+        radiusPx: Float = 6f
     ): Bitmap {
         if (maskSpec.isEmpty) {
             return source.copy(Bitmap.Config.ARGB_8888, false)
@@ -40,13 +37,24 @@ object WatermarkInpainter {
 
         val width = source.width
         val height = source.height
-        val pad = (radiusPx.toInt() * 4).coerceIn(24, 64)
-        val roi = maskSpec.computePaddedRoi(width, height, pad)
+        val rawBox = maskSpec.computePaddedRoi(width, height, paddingPx = 0)
+            ?: return source.copy(Bitmap.Config.ARGB_8888, false)
+
+        // Resolution-adaptive context ring so PatchMatch sees plenty of surrounding environment texture
+        val maskMaxDim = max(rawBox.width(), rawBox.height())
+        val minImgDim = min(width, height)
+        val contextPad = maxOf(
+            (maskMaxDim * 0.85f).roundToInt(),
+            (minImgDim * 0.06f).roundToInt(),
+            48
+        ).coerceAtMost(360)
+
+        val roi = maskSpec.computePaddedRoi(width, height, contextPad)
             ?: return source.copy(Bitmap.Config.ARGB_8888, false)
 
         val roiW = roi.width()
         val roiH = roi.height()
-        if (roiW <= 1 || roiH <= 1) {
+        if (roiW <= 4 || roiH <= 4) {
             return source.copy(Bitmap.Config.ARGB_8888, false)
         }
 
@@ -55,14 +63,39 @@ object WatermarkInpainter {
         val roiMask = Bitmap.createBitmap(fullMask, roi.left, roi.top, roiW, roiH)
         fullMask.recycle()
 
+        // Scale edge dilation gently with image resolution
+        val resScale = (minImgDim / 900f).coerceIn(0.8f, 2.5f)
+        val dilationPx = ((radiusPx * 0.4f) * resScale).roundToInt().coerceIn(2, 6)
+
         val roiResult = try {
-            if (LiveEraseApp.isOpenCvReady && mode != InpaintMode.SOFT_FEATHER) {
-                inpaintWithOpenCv(roiSrc, roiMask, mode, radiusPx)
-            } else {
-                inpaintWithHarmonicDiffusion(roiSrc, roiMask, iterations = (radiusPx.toInt() * 5).coerceIn(18, 55))
+            when (mode) {
+                InpaintMode.TEXTURE_ADAPT -> {
+                    PatchMatchInpainter.inpaintRoi(
+                        roiSrc = roiSrc,
+                        roiMask = roiMask,
+                        isolateTextStrokes = false,
+                        dilationPx = dilationPx
+                    )
+                }
+                InpaintMode.SMART_TEXT -> {
+                    PatchMatchInpainter.inpaintRoi(
+                        roiSrc = roiSrc,
+                        roiMask = roiMask,
+                        isolateTextStrokes = true,
+                        dilationPx = dilationPx
+                    )
+                }
+                InpaintMode.NAVIER_STOKES -> {
+                    if (LiveEraseApp.isOpenCvReady) {
+                        val scaledRadius = (radiusPx * resScale).coerceIn(4f, 24f)
+                        inpaintWithOpenCvNs(roiSrc, roiMask, scaledRadius, dilationPx)
+                    } else {
+                        PatchMatchInpainter.inpaintRoi(roiSrc, roiMask, isolateTextStrokes = false, dilationPx = dilationPx)
+                    }
+                }
             }
         } catch (_: Throwable) {
-            inpaintWithHarmonicDiffusion(roiSrc, roiMask, iterations = 28)
+            PatchMatchInpainter.inpaintRoi(roiSrc, roiMask, isolateTextStrokes = false, dilationPx = 2)
         } finally {
             roiSrc.recycle()
             roiMask.recycle()
@@ -75,11 +108,11 @@ object WatermarkInpainter {
         return output
     }
 
-    private fun inpaintWithOpenCv(
+    private fun inpaintWithOpenCvNs(
         roiSrc: Bitmap,
         roiMask: Bitmap,
-        mode: InpaintMode,
-        radiusPx: Float
+        scaledRadiusPx: Float,
+        dilationPx: Int
     ): Bitmap {
         val rgbaMat = Mat()
         val rgbMat = Mat()
@@ -97,16 +130,12 @@ object WatermarkInpainter {
             Imgproc.cvtColor(maskRgba, maskGray, Imgproc.COLOR_RGBA2GRAY)
             Imgproc.threshold(maskGray, maskGray, 127.0, 255.0, Imgproc.THRESH_BINARY)
 
-            // Slight 3x3 dilation removes anti-aliased fringe halos around text watermarks
-            val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0))
+            val kSize = (dilationPx * 2 + 1).toDouble()
+            val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(kSize, kSize))
             Imgproc.dilate(maskGray, dilatedMask, kernel)
             kernel.release()
 
-            val flag = when (mode) {
-                InpaintMode.NAVIER_STOKES -> Photo.INPAINT_NS
-                else -> Photo.INPAINT_TELEA
-            }
-            Photo.inpaint(rgbMat, dilatedMask, dstRgb, radiusPx.toDouble().coerceIn(2.0, 18.0), flag)
+            Photo.inpaint(rgbMat, dilatedMask, dstRgb, scaledRadiusPx.toDouble(), Photo.INPAINT_NS)
             Imgproc.cvtColor(dstRgb, dstRgba, Imgproc.COLOR_RGB2RGBA)
 
             val outBmp = Bitmap.createBitmap(roiSrc.width, roiSrc.height, Bitmap.Config.ARGB_8888)
@@ -121,110 +150,5 @@ object WatermarkInpainter {
             dstRgb.release()
             dstRgba.release()
         }
-    }
-
-    /**
-     * Pure-Kotlin iterative harmonic diffusion (Laplace relaxation with 8-connected neighbors).
-     * Initializes masked pixels from nearest unmasked boundary colors, then relaxes smoothly.
-     */
-    private fun inpaintWithHarmonicDiffusion(
-        roiSrc: Bitmap,
-        roiMask: Bitmap,
-        iterations: Int
-    ): Bitmap {
-        val w = roiSrc.width
-        val h = roiSrc.height
-        val size = w * h
-
-        val pixels = IntArray(size)
-        val maskPixels = IntArray(size)
-        roiSrc.getPixels(pixels, 0, w, 0, 0, w, h)
-        roiMask.getPixels(maskPixels, 0, w, 0, 0, w, h)
-
-        val isMasked = BooleanArray(size) { i -> (maskPixels[i] and 0xFF) > 127 }
-
-        // Dilate mask by 1px for cleaner edges
-        val dilated = isMasked.copyOf()
-        for (y in 1 until h - 1) {
-            val row = y * w
-            for (x in 1 until w - 1) {
-                val idx = row + x
-                if (isMasked[idx]) {
-                    dilated[idx - 1] = true
-                    dilated[idx + 1] = true
-                    dilated[idx - w] = true
-                    dilated[idx + w] = true
-                }
-            }
-        }
-
-        val rBuf = FloatArray(size)
-        val gBuf = FloatArray(size)
-        val bBuf = FloatArray(size)
-
-        var avgR = 0f
-        var avgG = 0f
-        var avgB = 0f
-        var unmaskedCount = 0
-
-        for (i in 0 until size) {
-            val c = pixels[i]
-            val r = Color.red(c).toFloat()
-            val g = Color.green(c).toFloat()
-            val b = Color.blue(c).toFloat()
-            rBuf[i] = r
-            gBuf[i] = g
-            bBuf[i] = b
-            if (!dilated[i]) {
-                avgR += r
-                avgG += g
-                avgB += b
-                unmaskedCount++
-            }
-        }
-
-        if (unmaskedCount > 0) {
-            avgR /= unmaskedCount
-            avgG /= unmaskedCount
-            avgB /= unmaskedCount
-        }
-
-        // Seed masked pixels with surrounding average color for faster convergence
-        val maskedIndices = IntArray(size)
-        var maskedLen = 0
-        for (y in 1 until h - 1) {
-            val row = y * w
-            for (x in 1 until w - 1) {
-                val idx = row + x
-                if (dilated[idx]) {
-                    rBuf[idx] = avgR
-                    gBuf[idx] = avgG
-                    bBuf[idx] = avgB
-                    maskedIndices[maskedLen++] = idx
-                }
-            }
-        }
-
-        // Gauss-Seidel harmonic relaxation (in-place converges 2x faster than Jacobi)
-        for (iter in 0 until iterations) {
-            for (k in 0 until maskedLen) {
-                val idx = maskedIndices[k]
-                rBuf[idx] = 0.25f * (rBuf[idx - 1] + rBuf[idx + 1] + rBuf[idx - w] + rBuf[idx + w])
-                gBuf[idx] = 0.25f * (gBuf[idx - 1] + gBuf[idx + 1] + gBuf[idx - w] + gBuf[idx + w])
-                bBuf[idx] = 0.25f * (bBuf[idx - 1] + bBuf[idx + 1] + bBuf[idx - w] + bBuf[idx + w])
-            }
-        }
-
-        for (k in 0 until maskedLen) {
-            val idx = maskedIndices[k]
-            val r = rBuf[idx].toInt().coerceIn(0, 255)
-            val g = gBuf[idx].toInt().coerceIn(0, 255)
-            val b = bBuf[idx].toInt().coerceIn(0, 255)
-            pixels[idx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-        }
-
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        out.setPixels(pixels, 0, w, 0, 0, w, h)
-        return out
     }
 }

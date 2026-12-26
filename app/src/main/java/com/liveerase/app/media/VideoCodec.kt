@@ -1,10 +1,8 @@
 package com.liveerase.app.media
 
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.ImageFormat
 import android.graphics.Matrix
-import android.graphics.Rect
 import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -27,11 +25,11 @@ data class VideoInfo(
 )
 
 /**
- * Hardware-accelerated Android MediaExtractor + MediaCodec + MediaMuxer video processor.
+ * Hardware-accelerated Android MediaExtractor + MediaCodec + EGL Surface + MediaMuxer processor.
  *
- * Decodes every video frame into an upright ARGB_8888 Bitmap, applies the caller's
- * watermark-removal callback, re-encodes to H.264 AVC via Surface input (avoiding
- * vendor YUV stride issues), and muxes the original audio track verbatim.
+ * Uses [EglBitmapInputSurface] with `eglPresentationTimeANDROID` so every encoded video frame
+ * receives its exact 0-based microsecond presentation timestamp (maintaining smooth original
+ * frame rate, camera-grade high-bitrate visual clarity, and tight audio/video synchronization).
  */
 object VideoCodec {
 
@@ -82,8 +80,8 @@ object VideoCodec {
             val delayMs = (info.durationMs / count).toInt().coerceIn(40, 250)
             for (i in 0 until count) {
                 val timeUs = i * stepUs
-                val bmp = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                val bmp = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                    ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 if (bmp != null) {
                     frames.add(DecodedFrame(bmp.copy(Bitmap.Config.ARGB_8888, false), delayMs))
                     bmp.recycle()
@@ -96,8 +94,8 @@ object VideoCodec {
     }
 
     /**
-     * Processes every frame of [inputVideo] through [frameProcessor], writes H.264 MP4 to
-     * [outputVideo], and preserves the original audio track if present.
+     * Processes every frame of [inputVideo] through [frameProcessor], encodes high-bitrate H.264
+     * MP4 to [outputVideo] with exact frame timestamps, and preserves the original audio track.
      */
     fun processVideo(
         inputVideo: File,
@@ -106,10 +104,10 @@ object VideoCodec {
         onProgress: (Int, Int) -> Unit = { _, _ -> }
     ) {
         val info = probeVideo(inputVideo)
-        // H.264 requires even dimensions
         val encWidth = (info.displayWidth / 2) * 2
         val encHeight = (info.displayHeight / 2) * 2
         val estimatedTotalFrames = ((info.durationMs / 1000.0) * info.frameRate).roundToInt().coerceAtLeast(1)
+        val frameStepUs = (1_000_000L / info.frameRate.coerceAtLeast(15)).coerceAtLeast(10_000L)
 
         val extractor = MediaExtractor()
         extractor.setDataSource(inputVideo.absolutePath)
@@ -133,8 +131,8 @@ object VideoCodec {
 
         require(videoTrackIndex >= 0 && inputVideoFormat != null) { "No video track found" }
 
-        // Configure H.264 encoder with Surface input
-        val bitrate = (encWidth * encHeight * info.frameRate * 0.18f).toInt().coerceIn(2_000_000, 14_000_000)
+        // High-definition bitrate (~18-28 Mbps for 1080p/1440p 30fps) so Live Photo frames stay razor-sharp
+        val bitrate = (encWidth * encHeight * info.frameRate * 0.40f).toInt().coerceIn(8_000_000, 28_000_000)
         val outFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encWidth, encHeight).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
@@ -144,10 +142,9 @@ object VideoCodec {
 
         val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         encoder.configure(outFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        val inputSurface = encoder.createInputSurface()
+        val eglSurface = EglBitmapInputSurface(encoder.createInputSurface(), encWidth, encHeight)
         encoder.start()
 
-        // Configure decoder for flexible YUV_420_888 ByteBuffer/Image output
         val decoderMime = inputVideoFormat.getString(MediaFormat.KEY_MIME)!!
         inputVideoFormat.setInteger(
             MediaFormat.KEY_COLOR_FORMAT,
@@ -161,6 +158,7 @@ object VideoCodec {
         var muxerVideoTrack = -1
         var muxerAudioTrack = -1
         var muxerStarted = false
+        var lastMuxedVideoPtsUs = -1L
 
         val decInfo = MediaCodec.BufferInfo()
         val encInfo = MediaCodec.BufferInfo()
@@ -178,7 +176,11 @@ object VideoCodec {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         muxerVideoTrack = muxer.addTrack(encoder.outputFormat)
                         if (inputAudioFormat != null) {
-                            muxerAudioTrack = muxer.addTrack(inputAudioFormat)
+                            try {
+                                muxerAudioTrack = muxer.addTrack(inputAudioFormat)
+                            } catch (_: Throwable) {
+                                muxerAudioTrack = -1
+                            }
                         }
                         muxer.start()
                         muxerStarted = true
@@ -187,6 +189,10 @@ object VideoCodec {
                         val encodedData = encoder.getOutputBuffer(outIdx)
                         if (encodedData != null && encInfo.size > 0 && muxerStarted) {
                             if ((encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                                if (encInfo.presentationTimeUs <= lastMuxedVideoPtsUs) {
+                                    encInfo.presentationTimeUs = lastMuxedVideoPtsUs + 1000L
+                                }
+                                lastMuxedVideoPtsUs = encInfo.presentationTimeUs
                                 encodedData.position(encInfo.offset)
                                 encodedData.limit(encInfo.offset + encInfo.size)
                                 muxer.writeSampleData(muxerVideoTrack, encodedData, encInfo)
@@ -203,6 +209,8 @@ object VideoCodec {
         var inputDone = false
         var outputDone = false
         var frameCounter = 0
+        var firstVideoPtsUs = -1L
+        var lastSubmittedPtsUs = -1L
 
         try {
             while (!outputDone) {
@@ -236,17 +244,16 @@ object VideoCodec {
                             val processed = frameProcessor(upright)
                             if (processed !== upright) upright.recycle()
 
-                            val canvas: Canvas = inputSurface.lockCanvas(null)
-                            try {
-                                canvas.drawBitmap(
-                                    processed,
-                                    null,
-                                    Rect(0, 0, encWidth, encHeight),
-                                    null
-                                )
-                            } finally {
-                                inputSurface.unlockCanvasAndPost(canvas)
+                            if (firstVideoPtsUs < 0L) {
+                                firstVideoPtsUs = decInfo.presentationTimeUs.coerceAtLeast(0L)
                             }
+                            var framePtsUs = (decInfo.presentationTimeUs - firstVideoPtsUs).coerceAtLeast(0L)
+                            if (lastSubmittedPtsUs >= 0L && framePtsUs <= lastSubmittedPtsUs) {
+                                framePtsUs = lastSubmittedPtsUs + frameStepUs
+                            }
+                            lastSubmittedPtsUs = framePtsUs
+
+                            eglSurface.drawFrame(processed, framePtsUs)
                             processed.recycle()
 
                             frameCounter++
@@ -263,26 +270,27 @@ object VideoCodec {
 
             drainEncoder(true)
 
-            // Copy original audio track verbatim if present
+            // Copy original audio track normalized to 0 us so A/V start in exact sync
             if (audioTrackIndex >= 0 && muxerAudioTrack >= 0 && muxerStarted) {
-                copyAudioTrack(inputVideo, audioTrackIndex, muxer, muxerAudioTrack)
+                copyAudioTrackNormalized(inputVideo, audioTrackIndex, muxer, muxerAudioTrack)
             }
         } finally {
-            decoder.stop()
+            try { decoder.stop() } catch (_: Throwable) {}
             decoder.release()
-            encoder.stop()
+            try { encoder.stop() } catch (_: Throwable) {}
             encoder.release()
-            inputSurface.release()
+            eglSurface.release()
             extractor.release()
             if (muxerStarted) {
-                muxer.stop()
+                try { muxer.stop() } catch (_: Throwable) {}
             }
             muxer.release()
         }
     }
 
     /**
-     * Encodes a sequence of Bitmaps (e.g., from GIF or WebP) into an H.264 MP4 video.
+     * Encodes a sequence of Bitmaps (e.g., from GIF or WebP) into an H.264 MP4 video
+     * honoring each frame's exact delay duration.
      */
     fun encodeBitmapsToMp4(
         frames: List<Bitmap>,
@@ -296,7 +304,7 @@ object VideoCodec {
         val avgDelay = delaysMs.average().takeIf { it > 0 } ?: 80.0
         val fps = (1000.0 / avgDelay).roundToInt().coerceIn(8, 30)
 
-        val bitrate = (encWidth * encHeight * fps * 0.2f).toInt().coerceIn(1_500_000, 10_000_000)
+        val bitrate = (encWidth * encHeight * fps * 0.35f).toInt().coerceIn(4_000_000, 20_000_000)
         val outFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encWidth, encHeight).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
@@ -306,7 +314,7 @@ object VideoCodec {
 
         val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         encoder.configure(outFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        val inputSurface = encoder.createInputSurface()
+        val eglSurface = EglBitmapInputSurface(encoder.createInputSurface(), encWidth, encHeight)
         encoder.start()
 
         val muxer = MediaMuxer(outputVideo.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -341,28 +349,28 @@ object VideoCodec {
             }
         }
 
+        var cumulativePtsUs = 0L
         try {
             for (i in frames.indices) {
-                val canvas = inputSurface.lockCanvas(null)
-                try {
-                    canvas.drawBitmap(frames[i], null, Rect(0, 0, encWidth, encHeight), null)
-                } finally {
-                    inputSurface.unlockCanvasAndPost(canvas)
-                }
+                eglSurface.drawFrame(frames[i], cumulativePtsUs)
+                val delayUs = (delaysMs.getOrElse(i) { 80 }.coerceAtLeast(20)) * 1000L
+                cumulativePtsUs += delayUs
                 drain(false)
                 onProgress(i + 1, frames.size)
             }
             drain(true)
         } finally {
-            encoder.stop()
+            try { encoder.stop() } catch (_: Throwable) {}
             encoder.release()
-            inputSurface.release()
-            if (muxerStarted) muxer.stop()
+            eglSurface.release()
+            if (muxerStarted) {
+                try { muxer.stop() } catch (_: Throwable) {}
+            }
             muxer.release()
         }
     }
 
-    private fun copyAudioTrack(
+    private fun copyAudioTrackNormalized(
         inputVideo: File,
         audioTrackIndex: Int,
         muxer: MediaMuxer,
@@ -374,12 +382,23 @@ object VideoCodec {
             audioExtractor.selectTrack(audioTrackIndex)
             val buf = ByteBuffer.allocate(256 * 1024)
             val info = MediaCodec.BufferInfo()
+            var baseAudioPtsUs = -1L
+            var lastAudioPtsUs = -1L
+
             while (true) {
                 val size = audioExtractor.readSampleData(buf, 0)
                 if (size < 0) break
+                val rawPts = audioExtractor.sampleTime
+                if (baseAudioPtsUs < 0L) baseAudioPtsUs = rawPts.coerceAtLeast(0L)
+                var normPts = (rawPts - baseAudioPtsUs).coerceAtLeast(0L)
+                if (lastAudioPtsUs >= 0L && normPts <= lastAudioPtsUs) {
+                    normPts = lastAudioPtsUs + 100L
+                }
+                lastAudioPtsUs = normPts
+
                 info.offset = 0
                 info.size = size
-                info.presentationTimeUs = audioExtractor.sampleTime
+                info.presentationTimeUs = normPts
                 info.flags = audioExtractor.sampleFlags
                 muxer.writeSampleData(muxerAudioTrack, buf, info)
                 audioExtractor.advance()
@@ -390,13 +409,17 @@ object VideoCodec {
     }
 
     /**
-     * Converts a `YUV_420_888` MediaCodec [Image] directly into an ARGB_8888 [Bitmap]
-     * respecting arbitrary plane rowStrides and pixelStrides.
+     * Converts a `YUV_420_888` MediaCodec [Image] directly into an ARGB_8888 [Bitmap],
+     * honoring `image.cropRect` (eliminating hardware macroblock padding borders on MediaTek/Qualcomm).
      */
     private fun yuvImageToBitmap(image: Image): Bitmap {
         require(image.format == ImageFormat.YUV_420_888) { "Unsupported image format: ${image.format}" }
-        val width = image.width
-        val height = image.height
+        val crop = image.cropRect
+        val cropLeft = crop.left.coerceAtLeast(0)
+        val cropTop = crop.top.coerceAtLeast(0)
+        val width = crop.width().coerceIn(2, image.width - cropLeft)
+        val height = crop.height().coerceIn(2, image.height - cropTop)
+
         val yPlane = image.planes[0]
         val uPlane = image.planes[1]
         val vPlane = image.planes[2]
@@ -413,10 +436,12 @@ object VideoCodec {
         val argb = IntArray(width * height)
         var outIdx = 0
 
-        for (row in 0 until height) {
+        for (rIdx in 0 until height) {
+            val row = cropTop + rIdx
             val yRowOffset = row * yRowStride
             val uvRowOffset = (row shr 1) * uvRowStride
-            for (col in 0 until width) {
+            for (cIdx in 0 until width) {
+                val col = cropLeft + cIdx
                 val y = (yBuf.get(yRowOffset + col * yPixelStride).toInt() and 0xFF) - 16
                 val uvIdx = uvRowOffset + (col shr 1) * uvPixelStride
                 val u = (uBuf.get(uvIdx).toInt() and 0xFF) - 128

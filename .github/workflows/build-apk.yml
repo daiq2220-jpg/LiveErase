@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Android APK & iOS IPA
 
 on:
   push:
@@ -7,7 +7,8 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
+  build-android:
+    name: Build Android APK
     runs-on: ubuntu-latest
 
     steps:
@@ -25,14 +26,59 @@ jobs:
         with:
           gradle-version: 8.10.2
 
-      - name: Run Unit Tests
+      - name: Run Android Unit Tests
         run: gradle testDebugUnitTest
 
       - name: Build Debug APK
         run: gradle assembleDebug
 
-      - name: Upload APK Artifact
+      - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LiveErase-debug-apk
+          name: LiveErase-Android-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+
+  build-ios:
+    name: Build iOS IPA
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure XcodeGen is installed
+        run: |
+          if ! command -v xcodegen &> /dev/null; then
+            brew install xcodegen
+          fi
+
+      - name: Generate Xcode Project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build Release iOS App (Unsigned)
+        working-directory: ios
+        run: |
+          xcodebuild build \
+            -project LiveErase.xcodeproj \
+            -scheme LiveErase \
+            -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package Unsigned IPA
+        working-directory: ios
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/LiveErase.app Payload/
+          zip -qry LiveErase-iOS.ipa Payload
+          rm -rf Payload
+
+      - name: Upload iOS IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiveErase-iOS-ipa
+          path: ios/LiveErase-iOS.ipa

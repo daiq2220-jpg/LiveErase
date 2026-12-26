@@ -1,0 +1,3 @@
+-keep class org.opencv.** { *; }
+-dontwarn org.opencv.**
+-keep class com.bumptech.glide.gifdecoder.** { *; }

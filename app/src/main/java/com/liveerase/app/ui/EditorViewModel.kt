@@ -15,6 +15,8 @@ import com.liveerase.app.media.NormalizedPoint
 import com.liveerase.app.media.NormalizedRect
 import com.liveerase.app.media.NormalizedStroke
 import com.liveerase.app.media.ProcessingProgress
+import com.liveerase.app.media.ScannedLivePhotoItem
+import com.liveerase.app.media.VivoLivePhotoCodec
 import com.liveerase.app.media.WatermarkMaskSpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -34,6 +36,9 @@ enum class MaskTool {
 data class EditorUiState(
     val media: LoadedMedia? = null,
     val isLoadingMedia: Boolean = false,
+    val isScanningLivePhotos: Boolean = false,
+    val showLivePhotoPicker: Boolean = false,
+    val scannedLivePhotos: List<ScannedLivePhotoItem> = emptyList(),
     val errorMessage: String? = null,
     val activeTool: MaskTool = MaskTool.RECT,
     val brushWidthFraction: Float = 0.045f,
@@ -45,7 +50,7 @@ data class EditorUiState(
     val showPreviewRepaired: Boolean = false,
     val previewRepairedBitmap: Bitmap? = null,
     val isGeneratingPreview: Boolean = false,
-    val selectedExportFormat: ExportFormat = ExportFormat.LIVE_PHOTO_JPG,
+    val selectedExportFormat: ExportFormat = ExportFormat.VIVO_DUAL_LIVE,
     val processingProgress: ProcessingProgress? = null,
     val exportResult: ExportResult? = null
 )
@@ -58,6 +63,91 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val undoStack = ArrayDeque<WatermarkMaskSpec>()
     private var nextId = 1L
     private var playbackJob: Job? = null
+
+    fun scanDeviceLivePhotos() {
+        _uiState.update {
+            it.copy(
+                isScanningLivePhotos = true,
+                showLivePhotoPicker = true,
+                errorMessage = null
+            )
+        }
+        viewModelScope.launch {
+            try {
+                val list = withContext(Dispatchers.IO) {
+                    VivoLivePhotoCodec.scanDeviceLivePhotos(getApplication())
+                }
+                _uiState.update {
+                    it.copy(
+                        isScanningLivePhotos = false,
+                        scannedLivePhotos = list
+                    )
+                }
+            } catch (e: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isScanningLivePhotos = false,
+                        showLivePhotoPicker = false,
+                        errorMessage = "扫描实况图失败：${e.message ?: "请检查相册权限"}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissLivePhotoPicker() {
+        _uiState.update { it.copy(showLivePhotoPicker = false) }
+    }
+
+    fun selectScannedLivePhoto(item: ScannedLivePhotoItem) {
+        _uiState.update { it.copy(showLivePhotoPicker = false) }
+        if (item.isDualFile && item.videoUri != null) {
+            loadPairedLivePhoto(item.imageUri, item.videoUri, item.displayName)
+        } else {
+            loadMedia(item.imageUri)
+        }
+    }
+
+    fun loadPairedLivePhoto(imageUri: Uri, videoUri: Uri, displayName: String? = null) {
+        stopPlayback()
+        _uiState.update {
+            it.copy(
+                isLoadingMedia = true,
+                errorMessage = null,
+                exportResult = null,
+                showPreviewRepaired = false,
+                previewRepairedBitmap = null
+            )
+        }
+
+        viewModelScope.launch {
+            try {
+                val loaded = MediaRepository.loadPairedLivePhoto(
+                    context = getApplication(),
+                    imageUri = imageUri,
+                    videoUri = videoUri,
+                    displayNameOverride = displayName
+                )
+                undoStack.clear()
+                _uiState.update {
+                    it.copy(
+                        media = loaded,
+                        isLoadingMedia = false,
+                        maskSpec = WatermarkMaskSpec(),
+                        currentFrameIndex = 0,
+                        selectedExportFormat = loaded.supportedExportFormats().first()
+                    )
+                }
+            } catch (e: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isLoadingMedia = false,
+                        errorMessage = e.message ?: "合并加载实况图失败"
+                    )
+                }
+            }
+        }
+    }
 
     fun loadMedia(uri: Uri) {
         stopPlayback()
@@ -101,6 +191,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.value.previewRepairedBitmap?.let { if (!it.isRecycled) it.recycle() }
         undoStack.clear()
         _uiState.value = EditorUiState()
+    }
+
+    fun showErrorMessage(message: String) {
+        _uiState.update { it.copy(errorMessage = message) }
     }
 
     fun dismissError() {

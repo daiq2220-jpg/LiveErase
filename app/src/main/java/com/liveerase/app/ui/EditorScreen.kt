@@ -89,6 +89,7 @@ import com.liveerase.app.ui.theme.SurfaceDark
 import com.liveerase.app.ui.theme.SurfaceElevated
 import com.liveerase.app.ui.theme.TextPrimary
 import com.liveerase.app.ui.theme.TextSecondary
+import java.util.Locale
 
 @Composable
 fun EditorScreen(
@@ -131,8 +132,13 @@ fun EditorScreen(
                             Text(media.mediaType.badge, color = badgeColor, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
                         Spacer(Modifier.width(6.dp))
+                        val titleText = if (media.mediaType == MediaType.LIVE_PHOTO && media.isDualFileLivePhoto) {
+                            "实况图 (vivo 双轨已配对)"
+                        } else {
+                            media.mediaType.label
+                        }
                         Text(
-                            text = media.mediaType.label,
+                            text = titleText,
                             color = TextPrimary,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold
@@ -345,7 +351,6 @@ fun EditorScreen(
         }
     }
 
-    // Export format picker dialog
     if (showExportDialog) {
         ExportFormatDialog(
             supportedFormats = media.supportedExportFormats(),
@@ -359,12 +364,10 @@ fun EditorScreen(
         )
     }
 
-    // Processing progress dialog
     state.processingProgress?.let { progress ->
         ProcessingDialog(progress)
     }
 
-    // Export success dialog
     state.exportResult?.let { result ->
         ExportSuccessDialog(
             result = result,
@@ -393,7 +396,6 @@ private fun MaskEditorCanvas(
     var dragCurrent by remember { mutableStateOf<Offset?>(null) }
     val activeStrokePoints = remember { mutableStateListOf<NormalizedPoint>() }
 
-    // Compute exact fitted image rectangle inside container
     fun imageDisplayRect(): FloatArray {
         val cw = containerSize.width.toFloat().coerceAtLeast(1f)
         val ch = containerSize.height.toFloat().coerceAtLeast(1f)
@@ -480,7 +482,6 @@ private fun MaskEditorCanvas(
                 val dh = r[3]
                 val minDim = minOf(dw, dh)
 
-                // Draw committed rectangles
                 for (rect in state.maskSpec.rects) {
                     val left = ox + rect.left * dw
                     val top = oy + rect.top * dh
@@ -495,7 +496,6 @@ private fun MaskEditorCanvas(
                     )
                 }
 
-                // Draw in-progress rectangle
                 val s = dragStart
                 val e = dragCurrent
                 if (s != null && e != null) {
@@ -516,7 +516,6 @@ private fun MaskEditorCanvas(
                     )
                 }
 
-                // Draw committed brush strokes
                 for (stroke in state.maskSpec.strokes) {
                     if (stroke.points.isEmpty()) continue
                     val strokePx = (stroke.strokeWidthFraction * minDim).coerceAtLeast(6f)
@@ -544,7 +543,6 @@ private fun MaskEditorCanvas(
                     }
                 }
 
-                // Draw active brush stroke
                 if (activeStrokePoints.size > 1) {
                     val strokePx = (state.brushWidthFraction * minDim).coerceAtLeast(6f)
                     val path = Path().apply {
@@ -628,16 +626,18 @@ private fun ExportFormatDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(format.label, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                             val hint = when (format) {
-                                ExportFormat.LIVE_PHOTO_JPG -> "保留实况图动态视频与 XMP 元数据"
-                                ExportFormat.GIF -> "无限循环动图，适合微信/社交分享"
+                                ExportFormat.VIVO_DUAL_LIVE -> "保存同名 JPG+MP4 至相机相册并保留 vivo 实况标识，iQOO/vivo 原生相册长按直接播放"
+                                ExportFormat.LIVE_PHOTO_JPG -> "合并为单文件 Motion Photo (含 GCamera/VCamera XMP)，适合跨品牌与小红书发布"
+                                ExportFormat.GIF -> "无限循环动图，适合微信表情/社交分享"
                                 ExportFormat.MP4 -> "高画质 H.264 视频并保留原声"
                             }
-                            Text(hint, color = TextSecondary, fontSize = 12.sp)
+                            Text(hint, color = TextSecondary, fontSize = 12.sp, lineHeight = 16.sp)
                         }
                         if (isSelected) {
+                            Spacer(Modifier.width(8.dp))
                             Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = AccentCyan)
                         }
                     }
@@ -695,7 +695,11 @@ private fun ExportSuccessDialog(
     onDismiss: () -> Unit
 ) {
     val sizeKb = (result.fileSizeBytes / 1024.0)
-    val sizeText = if (sizeKb >= 1024) String.format("%.2f MB", sizeKb / 1024.0) else String.format("%.0f KB", sizeKb)
+    val sizeText = if (sizeKb >= 1024) {
+        String.format(Locale.US, "%.2f MB", sizeKb / 1024.0)
+    } else {
+        String.format(Locale.US, "%.0f KB", sizeKb)
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -706,11 +710,7 @@ private fun ExportSuccessDialog(
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("文件名：${result.displayName}", color = TextPrimary, fontSize = 13.sp)
                 Text("格式：${result.format.label} · $sizeText", color = TextSecondary, fontSize = 13.sp)
-                Text(
-                    text = if (result.format == ExportFormat.MP4) "保存路径：Movies/LiveErase" else "保存路径：Pictures/LiveErase",
-                    color = TextSecondary,
-                    fontSize = 12.sp
-                )
+                Text("保存位置：${result.savedPathHint}", color = TextSecondary, fontSize = 12.sp)
             }
         },
         confirmButton = {

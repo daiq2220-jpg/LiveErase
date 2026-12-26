@@ -15,7 +15,6 @@ class MotionPhotoCodecTest {
     val tempFolder = TemporaryFolder()
 
     private fun createDummyJpeg(): ByteArray {
-        // Minimal valid JPEG SOI + APP0 + payload + EOI
         val body = ByteArray(2048) { (it % 251).toByte() }
         val result = ByteArray(2 + body.size + 2)
         result[0] = 0xFF.toByte()
@@ -26,9 +25,18 @@ class MotionPhotoCodecTest {
         return result
     }
 
+    private fun createDummyHeic(size: Int = 2048): ByteArray {
+        val heic = ByteArray(size) { 0x22 }
+        heic[0] = 0x00; heic[1] = 0x00; heic[2] = 0x00; heic[3] = 24
+        heic[4] = 'f'.code.toByte(); heic[5] = 't'.code.toByte()
+        heic[6] = 'y'.code.toByte(); heic[7] = 'p'.code.toByte()
+        heic[8] = 'h'.code.toByte(); heic[9] = 'e'.code.toByte()
+        heic[10] = 'i'.code.toByte(); heic[11] = 'c'.code.toByte()
+        return heic
+    }
+
     private fun createDummyMp4(size: Int = 4096): ByteArray {
         val mp4 = ByteArray(size) { 0x11 }
-        // Box size = 24 bytes, type = "ftyp", major brand = "mp42"
         mp4[0] = 0x00; mp4[1] = 0x00; mp4[2] = 0x00; mp4[3] = 24
         mp4[4] = 'f'.code.toByte(); mp4[5] = 't'.code.toByte()
         mp4[6] = 'y'.code.toByte(); mp4[7] = 'p'.code.toByte()
@@ -75,6 +83,19 @@ class MotionPhotoCodecTest {
         val detected = MotionPhotoCodec.detect(combined)
         assertNotNull("Should detect embedded MP4 via ftyp scan", detected)
         assertEquals(jpeg.size.toLong(), detected!!.mp4StartOffset)
+        assertEquals(mp4.size.toLong(), detected.mp4Length)
+    }
+
+    @Test
+    fun detect_supportsHeicContainerWithEmbeddedMp4() {
+        val heic = createDummyHeic(2048)
+        val mp4 = createDummyMp4(3072)
+        val combined = File(tempFolder.root, "vivo_heic_live.heic")
+        combined.writeBytes(heic + mp4)
+
+        val detected = MotionPhotoCodec.detect(combined)
+        assertNotNull("Should skip HEIC header ftyp and locate embedded video ftyp", detected)
+        assertEquals(heic.size.toLong(), detected!!.mp4StartOffset)
         assertEquals(mp4.size.toLong(), detected.mp4Length)
     }
 

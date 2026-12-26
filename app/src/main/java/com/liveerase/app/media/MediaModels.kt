@@ -7,6 +7,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.net.Uri
+import android.os.Build
 import java.io.File
 
 enum class MediaType(val label: String, val badge: String) {
@@ -18,7 +19,8 @@ enum class MediaType(val label: String, val badge: String) {
 }
 
 enum class ExportFormat(val label: String, val extension: String, val mimeType: String) {
-    LIVE_PHOTO_JPG("实况图 (Live JPG)", "jpg", "image/jpeg"),
+    VIVO_DUAL_LIVE("vivo/iQOO 原生实况 (双文件)", "jpg", "image/jpeg"),
+    LIVE_PHOTO_JPG("通用实况图 (单文件 Live JPG)", "jpg", "image/jpeg"),
     GIF("GIF 动图", "gif", "image/gif"),
     MP4("MP4 视频", "mp4", "video/mp4")
 }
@@ -36,6 +38,27 @@ data class MotionPhotoMetadata(
     val version: Int
 )
 
+data class VivoFormatExtensions(
+    val jpgTrailingBytes: ByteArray = ByteArray(0),
+    val moovChildBoxes: List<ByteArray> = emptyList(),
+    val topLevelExtBoxes: List<ByteArray> = emptyList(),
+    val mp4TrailingBytes: ByteArray = ByteArray(0)
+) {
+    val hasAnyExtension: Boolean
+        get() = jpgTrailingBytes.isNotEmpty() ||
+            moovChildBoxes.isNotEmpty() ||
+            topLevelExtBoxes.isNotEmpty() ||
+            mp4TrailingBytes.isNotEmpty()
+}
+
+data class ScannedLivePhotoItem(
+    val imageUri: Uri,
+    val videoUri: Uri?,
+    val displayName: String,
+    val dateTakenMs: Long,
+    val isDualFile: Boolean
+)
+
 data class LoadedMedia(
     val sourceUri: Uri,
     val displayName: String,
@@ -49,10 +72,31 @@ data class LoadedMedia(
     val sourceFile: File,
     val stillCoverFile: File? = null,
     val videoFile: File? = null,
-    val motionMetadata: MotionPhotoMetadata? = null
+    val motionMetadata: MotionPhotoMetadata? = null,
+    val isDualFileLivePhoto: Boolean = false,
+    val vivoExtensions: VivoFormatExtensions? = null
 ) {
     fun supportedExportFormats(): List<ExportFormat> = when (mediaType) {
-        MediaType.LIVE_PHOTO -> listOf(ExportFormat.LIVE_PHOTO_JPG, ExportFormat.GIF, ExportFormat.MP4)
+        MediaType.LIVE_PHOTO -> {
+            val isVivoDevice = Build.MANUFACTURER.contains("vivo", ignoreCase = true) ||
+                Build.BRAND.contains("vivo", ignoreCase = true) ||
+                Build.BRAND.contains("iqoo", ignoreCase = true)
+            if (isDualFileLivePhoto || isVivoDevice) {
+                listOf(
+                    ExportFormat.VIVO_DUAL_LIVE,
+                    ExportFormat.LIVE_PHOTO_JPG,
+                    ExportFormat.GIF,
+                    ExportFormat.MP4
+                )
+            } else {
+                listOf(
+                    ExportFormat.LIVE_PHOTO_JPG,
+                    ExportFormat.VIVO_DUAL_LIVE,
+                    ExportFormat.GIF,
+                    ExportFormat.MP4
+                )
+            }
+        }
         MediaType.GIF -> listOf(ExportFormat.GIF, ExportFormat.MP4)
         MediaType.ANIMATED_WEBP -> listOf(ExportFormat.GIF, ExportFormat.MP4)
         MediaType.MP4_VIDEO -> listOf(ExportFormat.MP4, ExportFormat.GIF)
@@ -98,10 +142,6 @@ data class WatermarkMaskSpec(
     val isEmpty: Boolean
         get() = rects.isEmpty() && strokes.isEmpty()
 
-    /**
-     * Renders a binary mask Bitmap (white = watermark region to erase, black = keep)
-     * at the requested target dimensions.
-     */
     fun renderMaskBitmap(width: Int, height: Int): Bitmap {
         val mask = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(mask)
@@ -151,10 +191,6 @@ data class WatermarkMaskSpec(
         return mask
     }
 
-    /**
-     * Computes a padded bounding box (ROI) in pixel coordinates so inpainting only runs
-     * on the local neighborhood of the watermark rather than the full image.
-     */
     fun computePaddedRoi(width: Int, height: Int, paddingPx: Int): Rect? {
         if (isEmpty) return null
         var minX = Float.MAX_VALUE
@@ -205,5 +241,6 @@ data class ExportResult(
     val outputUri: Uri,
     val displayName: String,
     val format: ExportFormat,
-    val fileSizeBytes: Long
+    val fileSizeBytes: Long,
+    val savedPathHint: String = "Pictures/LiveErase"
 )
